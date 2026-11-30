@@ -295,7 +295,18 @@
     requestFrame();
   }
 
+  // The canvas sits behind the content (z-index -1), so an opaque <body>
+  // background would paint over it. Move that background up to <html>.
+  function exposeBackground() {
+    var body = document.body;
+    var background = window.getComputedStyle(body).backgroundColor;
+    if (!background || background === 'transparent' || background === 'rgba(0, 0, 0, 0)') return;
+    document.documentElement.style.backgroundColor = background;
+    body.style.backgroundColor = 'transparent';
+  }
+
   function start() {
+    exposeBackground();
     document.body.appendChild(canvas);
     resize();
     window.addEventListener('resize', resize);
