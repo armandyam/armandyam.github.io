@@ -7,9 +7,11 @@
  * so it reads as an unstructured but good-quality isotropic mesh.
  *
  * Nothing is drawn on top of page content. Every piece of text, image and
- * icon is measured, nearby pieces are clustered into blocks, and those blocks
- * are cut out of the canvas. The mesh shows in all the remaining white space:
- * the page margins, the gaps in the top bar, below the sidebar, and so on.
+ * icon is measured and cut out of the canvas, with small gaps between pieces
+ * (between lines, paragraphs, a heading and its text) closed up so the mesh
+ * never shows as slivers inside the content. It shows in all the remaining
+ * white space: the page margins, the gaps in the top bar, below the sidebar,
+ * beside a narrow card, and so on.
  */
 (function () {
   'use strict';
@@ -30,10 +32,13 @@
   // Regions are measured separately and never merged with each other, so the
   // sidebar and the article stay two blocks with free space below the shorter.
   var REGION_SELECTOR = '.masthead, .sidebar, .page__footer';
-  // Non-text content (text is picked up automatically).
-  var SOLID_SELECTOR = 'img, svg, video, iframe, canvas, input, button, select, textarea, i[class]';
-  var MERGE_GAP = 70;           // px, pieces closer than this become one block
-  var CONTENT_MARGIN = 14;      // px, breathing room kept around each block
+  // Non-text content (text is picked up automatically), plus rows whose
+  // columns should be cut out as one piece (date + text in the updates list).
+  var SOLID_SELECTOR = 'img, svg, video, iframe, canvas, input, button, select, textarea, i[class], .update-item';
+  var MASK_CELL = 6;            // px, resolution the cut-outs are computed at
+  var CLOSE_CELLS = 8;          // gaps up to twice this many cells are closed up
+  var MARGIN_CELLS = 2;         // breathing room kept around content, in cells
+  var CONTAINER_SLACK = 60;     // px, a block this much taller than its text is a container
   var REMEASURE_MS = 150;       // debounce for re-measuring the content
 
   if (!window.matchMedia || !window.requestAnimationFrame) return;
@@ -171,37 +176,94 @@
     return true;
   }
 
-  // Merge rectangles that are within MERGE_GAP of each other into their
-  // bounding box, repeating until nothing is left to merge.
-  function cluster(rects) {
-    var merged = true;
-    while (merged) {
-      merged = false;
-      rects.sort(function (a, b) { return a.y - b.y; });
-      for (var i = 0; i < rects.length; i++) {
-        var a = rects[i];
-        if (!a) continue;
-        for (var j = i + 1; j < rects.length; j++) {
-          var b = rects[j];
-          if (!b) continue;
-          if (b.y > a.y + a.h + MERGE_GAP) break;   // sorted by y: no later match
-          if (b.x > a.x + a.w + MERGE_GAP || b.x + b.w < a.x - MERGE_GAP) continue;
-          var right = Math.max(a.x + a.w, b.x + b.w);
-          var bottom = Math.max(a.y + a.h, b.y + b.h);
-          a.x = Math.min(a.x, b.x);
-          a.y = Math.min(a.y, b.y);
-          a.w = right - a.x;
-          a.h = bottom - a.y;
-          rects[j] = null;
-          merged = true;
+  // Grow (or shrink) the filled cells of a grid by `radius` cells in every
+  // direction, one axis at a time. Cells outside the grid count as empty.
+  function morph(grid, cols, rows, radius, grow) {
+    var out = new Uint8Array(grid.length);
+    var pass, line, i, count, lines, length, stride, offset;
+    for (pass = 0; pass < 2; pass++) {
+      lines = pass ? cols : rows;
+      length = pass ? rows : cols;
+      stride = pass ? cols : 1;
+      for (line = 0; line < lines; line++) {
+        offset = pass ? line : line * cols;
+        count = 0;
+        for (i = 0; i < Math.min(radius, length); i++) count += grid[offset + i * stride];
+        for (i = 0; i < length; i++) {
+          if (i + radius < length) count += grid[offset + (i + radius) * stride];
+          if (i - radius - 1 >= 0) count -= grid[offset + (i - radius - 1) * stride];
+          out[offset + i * stride] = grow ? (count > 0 ? 1 : 0) : (count === 2 * radius + 1 ? 1 : 0);
         }
       }
-      rects = rects.filter(Boolean);
+      grid = out;
+      out = new Uint8Array(grid.length);
     }
-    return rects;
+    return grid;
   }
 
-  // Find every piece of visible content and store it as clustered blocks,
+  // Turn loose content pieces into the rectangles to cut out. The pieces are
+  // drawn on a coarse grid, grown so that nearby pieces fuse, then shrunk
+  // back to leave just a small margin. Unlike a bounding box, this closes
+  // small gaps without swallowing large empty areas next to narrow content.
+  function buildBlocks(pieces) {
+    var pad = CLOSE_CELLS + 1;
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    var i, x, y;
+    for (i = 0; i < pieces.length; i++) {
+      minX = Math.min(minX, pieces[i].x);
+      minY = Math.min(minY, pieces[i].y);
+      maxX = Math.max(maxX, pieces[i].x + pieces[i].w);
+      maxY = Math.max(maxY, pieces[i].y + pieces[i].h);
+    }
+    var originX = Math.floor(minX / MASK_CELL) - pad;
+    var originY = Math.floor(minY / MASK_CELL) - pad;
+    var cols = Math.ceil(maxX / MASK_CELL) + pad - originX;
+    var rows = Math.ceil(maxY / MASK_CELL) + pad - originY;
+    var grid = new Uint8Array(cols * rows);
+
+    for (i = 0; i < pieces.length; i++) {
+      var x0 = Math.floor(pieces[i].x / MASK_CELL) - originX;
+      var x1 = Math.ceil((pieces[i].x + pieces[i].w) / MASK_CELL) - originX;
+      var y0 = Math.floor(pieces[i].y / MASK_CELL) - originY;
+      var y1 = Math.ceil((pieces[i].y + pieces[i].h) / MASK_CELL) - originY;
+      for (y = y0; y < y1; y++) grid.fill(1, y * cols + x0, y * cols + x1);
+    }
+
+    grid = morph(grid, cols, rows, CLOSE_CELLS, true);
+    grid = morph(grid, cols, rows, CLOSE_CELLS - MARGIN_CELLS, false);
+
+    // Read the grid back as rectangles: horizontal runs of filled cells,
+    // stacked into one rectangle while consecutive rows repeat the same run.
+    var blocks = [];
+    var open = {};
+    for (y = 0; y <= rows; y++) {
+      var next = {};
+      if (y < rows) {
+        x = 0;
+        while (x < cols) {
+          if (!grid[y * cols + x]) { x++; continue; }
+          var start = x;
+          while (x < cols && grid[y * cols + x]) x++;
+          var key = start + ':' + x;
+          next[key] = open[key] || { x: start, w: x - start, y: y, h: 0 };
+          next[key].h++;
+          delete open[key];
+        }
+      }
+      for (var done in open) {
+        blocks.push({
+          x: (open[done].x + originX) * MASK_CELL,
+          y: (open[done].y + originY) * MASK_CELL,
+          w: open[done].w * MASK_CELL,
+          h: open[done].h * MASK_CELL
+        });
+      }
+      open = next;
+    }
+    return blocks;
+  }
+
+  // Find every piece of visible content and store it as cut-out blocks,
   // positioned relative to its region so sticky regions can move on scroll.
   function measureContent() {
     var roots = [document.body];
@@ -235,8 +297,16 @@
       }
     }
 
+    // Text is cut out as the box of the block that holds it (the paragraph,
+    // heading, list item, link button or card), not line by line, so a column
+    // of text gets one straight edge instead of following every line ending.
+    // The exception is loose text sitting directly in a big container: there
+    // the container's box says nothing about where the text is, so the text's
+    // own line boxes are used.
     var range = document.createRange();
     var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+    var blocks = [];      // block elements holding text
+    var texts = [];       // per block: { lines: [boxes], top, bottom }
     var node;
     while ((node = walker.nextNode())) {
       var parent = node.parentElement;
@@ -244,8 +314,33 @@
       var tag = parent.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
       if (!isVisible(parent)) continue;
+      var block = parent;
+      while (block !== document.body && block.parentElement &&
+             /^(inline|contents)$/.test(window.getComputedStyle(block).display)) {
+        block = block.parentElement;
+      }
+      var at = blocks.indexOf(block);
+      if (at < 0) {
+        at = blocks.length;
+        blocks.push(block);
+        texts.push({ lines: [], top: Infinity, bottom: -Infinity });
+      }
       range.selectNodeContents(node);
-      add(parent, range.getClientRects());
+      var lines = range.getClientRects();
+      for (k = 0; k < lines.length; k++) {
+        texts[at].lines.push(lines[k]);
+        texts[at].top = Math.min(texts[at].top, lines[k].top);
+        texts[at].bottom = Math.max(texts[at].bottom, lines[k].bottom);
+      }
+    }
+    for (i = 0; i < blocks.length; i++) {
+      var box = blocks[i].getBoundingClientRect();
+      var textHeight = texts[i].bottom - texts[i].top;
+      if (blocks[i] !== document.body && box.height <= textHeight + CONTAINER_SLACK) {
+        add(blocks[i], [box]);
+      } else {
+        add(blocks[i], texts[i].lines);
+      }
     }
 
     var solids = document.querySelectorAll(SOLID_SELECTOR);
@@ -256,7 +351,7 @@
 
     regions = [];
     for (i = 0; i < roots.length; i++) {
-      if (pieces[i].length) regions.push({ root: roots[i], blocks: cluster(pieces[i]) });
+      if (pieces[i].length) regions.push({ root: roots[i], blocks: buildBlocks(pieces[i]) });
     }
     requestFrame();
   }
@@ -269,17 +364,17 @@
     }, REMEASURE_MS);
   }
 
-  // Viewport rectangles currently covered by page content, with a margin.
+  // Viewport rectangles currently covered by page content.
   function contentRects() {
     var rects = [];
     for (var i = 0; i < regions.length; i++) {
       var origin = regions[i].root.getBoundingClientRect();
       var blocks = regions[i].blocks;
       for (var b = 0; b < blocks.length; b++) {
-        var x = origin.left + blocks[b].x - CONTENT_MARGIN;
-        var y = origin.top + blocks[b].y - CONTENT_MARGIN;
-        var w = blocks[b].w + 2 * CONTENT_MARGIN;
-        var h = blocks[b].h + 2 * CONTENT_MARGIN;
+        var x = origin.left + blocks[b].x;
+        var y = origin.top + blocks[b].y;
+        var w = blocks[b].w;
+        var h = blocks[b].h;
         if (x > width || y > height || x + w < 0 || y + h < 0) continue;
         rects.push({ x: x, y: y, w: w, h: h });
       }
