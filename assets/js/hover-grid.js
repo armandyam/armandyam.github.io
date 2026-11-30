@@ -6,9 +6,10 @@
  * The mesh is a lattice of near-equilateral triangles with jittered points,
  * so it reads as an unstructured but good-quality isotropic mesh.
  *
- * Nothing is drawn where the page has content: the header, the main content
- * column and the footer are cut out, so the mesh only shows in the empty
- * space around them.
+ * Nothing is drawn on top of page content. Every piece of text, image and
+ * icon is measured, nearby pieces are clustered into blocks, and those blocks
+ * are cut out of the canvas. The mesh shows in all the remaining white space:
+ * the page margins, the gaps in the top bar, below the sidebar, and so on.
  */
 (function () {
   'use strict';
@@ -25,9 +26,15 @@
   var NEIGHBOUR_FILL_ALPHA = 0.07;
   var BUCKET = 64;              // px, cell size of the hit-test index
 
-  // Regions the mesh must stay out of, and the breathing room around them.
-  var CONTENT_SELECTOR = '.masthead, #main, #main > *, .page__footer';
-  var CONTENT_MARGIN = 14;      // px
+  // Content the mesh must stay out of.
+  // Regions are measured separately and never merged with each other, so the
+  // sidebar and the article stay two blocks with free space below the shorter.
+  var REGION_SELECTOR = '.masthead, .sidebar, .page__footer';
+  // Non-text content (text is picked up automatically).
+  var SOLID_SELECTOR = 'img, svg, video, iframe, canvas, input, button, select, textarea, i[class]';
+  var MERGE_GAP = 70;           // px, pieces closer than this become one block
+  var CONTENT_MARGIN = 14;      // px, breathing room kept around each block
+  var REMEASURE_MS = 150;       // debounce for re-measuring the content
 
   if (!window.matchMedia || !window.requestAnimationFrame) return;
   // Needs a real pointer; skip touch-only devices and reduced-motion users.
@@ -53,6 +60,8 @@
   var cursorTri = -1;     // triangle under the cursor, -1 when none
   var fading = [];        // { tri, born }
   var frameRequested = false;
+  var regions = [];       // { root, blocks: [{ x, y, w, h }] relative to root }
+  var measureTimer = null;
 
   // Small seeded generator so the mesh is the same on every page and visit.
   function makeRandom(seed) {
@@ -155,20 +164,125 @@
     return -1;
   }
 
+  function isVisible(element) {
+    if (typeof element.checkVisibility === 'function') {
+      return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    }
+    return true;
+  }
+
+  // Merge rectangles that are within MERGE_GAP of each other into their
+  // bounding box, repeating until nothing is left to merge.
+  function cluster(rects) {
+    var merged = true;
+    while (merged) {
+      merged = false;
+      rects.sort(function (a, b) { return a.y - b.y; });
+      for (var i = 0; i < rects.length; i++) {
+        var a = rects[i];
+        if (!a) continue;
+        for (var j = i + 1; j < rects.length; j++) {
+          var b = rects[j];
+          if (!b) continue;
+          if (b.y > a.y + a.h + MERGE_GAP) break;   // sorted by y: no later match
+          if (b.x > a.x + a.w + MERGE_GAP || b.x + b.w < a.x - MERGE_GAP) continue;
+          var right = Math.max(a.x + a.w, b.x + b.w);
+          var bottom = Math.max(a.y + a.h, b.y + b.h);
+          a.x = Math.min(a.x, b.x);
+          a.y = Math.min(a.y, b.y);
+          a.w = right - a.x;
+          a.h = bottom - a.y;
+          rects[j] = null;
+          merged = true;
+        }
+      }
+      rects = rects.filter(Boolean);
+    }
+    return rects;
+  }
+
+  // Find every piece of visible content and store it as clustered blocks,
+  // positioned relative to its region so sticky regions can move on scroll.
+  function measureContent() {
+    var roots = [document.body];
+    var found = document.querySelectorAll(REGION_SELECTOR);
+    var i, k;
+    for (i = 0; i < found.length; i++) roots.push(found[i]);
+    var origins = [];
+    var pieces = [];
+    for (i = 0; i < roots.length; i++) {
+      origins.push(roots[i].getBoundingClientRect());
+      pieces.push([]);
+    }
+
+    function regionOf(element) {
+      var region = element.closest(REGION_SELECTOR);
+      var index = region ? roots.indexOf(region) : 0;
+      return index < 0 ? 0 : index;
+    }
+
+    function add(element, boxes) {
+      var index = regionOf(element);
+      for (var b = 0; b < boxes.length; b++) {
+        var box = boxes[b];
+        if (box.width < 2 || box.height < 2) continue;
+        pieces[index].push({
+          x: box.left - origins[index].left,
+          y: box.top - origins[index].top,
+          w: box.width,
+          h: box.height
+        });
+      }
+    }
+
+    var range = document.createRange();
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+    var node;
+    while ((node = walker.nextNode())) {
+      var parent = node.parentElement;
+      if (!parent || !/\S/.test(node.nodeValue)) continue;
+      var tag = parent.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+      if (!isVisible(parent)) continue;
+      range.selectNodeContents(node);
+      add(parent, range.getClientRects());
+    }
+
+    var solids = document.querySelectorAll(SOLID_SELECTOR);
+    for (k = 0; k < solids.length; k++) {
+      if (solids[k] === canvas || !isVisible(solids[k])) continue;
+      add(solids[k], [solids[k].getBoundingClientRect()]);
+    }
+
+    regions = [];
+    for (i = 0; i < roots.length; i++) {
+      if (pieces[i].length) regions.push({ root: roots[i], blocks: cluster(pieces[i]) });
+    }
+    requestFrame();
+  }
+
+  function scheduleMeasure() {
+    if (measureTimer) window.clearTimeout(measureTimer);
+    measureTimer = window.setTimeout(function () {
+      measureTimer = null;
+      measureContent();
+    }, REMEASURE_MS);
+  }
+
   // Viewport rectangles currently covered by page content, with a margin.
   function contentRects() {
     var rects = [];
-    var elements = document.querySelectorAll(CONTENT_SELECTOR);
-    for (var i = 0; i < elements.length; i++) {
-      var box = elements[i].getBoundingClientRect();
-      if (box.width <= 0 || box.height <= 0) continue;
-      if (box.bottom < 0 || box.top > height || box.right < 0 || box.left > width) continue;
-      rects.push({
-        x: box.left - CONTENT_MARGIN,
-        y: box.top - CONTENT_MARGIN,
-        w: box.width + 2 * CONTENT_MARGIN,
-        h: box.height + 2 * CONTENT_MARGIN
-      });
+    for (var i = 0; i < regions.length; i++) {
+      var origin = regions[i].root.getBoundingClientRect();
+      var blocks = regions[i].blocks;
+      for (var b = 0; b < blocks.length; b++) {
+        var x = origin.left + blocks[b].x - CONTENT_MARGIN;
+        var y = origin.top + blocks[b].y - CONTENT_MARGIN;
+        var w = blocks[b].w + 2 * CONTENT_MARGIN;
+        var h = blocks[b].h + 2 * CONTENT_MARGIN;
+        if (x > width || y > height || x + w < 0 || y + h < 0) continue;
+        rects.push({ x: x, y: y, w: w, h: h });
+      }
     }
     return rects;
   }
@@ -290,7 +404,15 @@
     exposeBackground();
     document.body.appendChild(canvas);
     resize();
+    measureContent();
     window.addEventListener('resize', resize);
+    // Re-measure whenever the layout can have changed: resize, late-loading
+    // images and fonts, the theme's intro animation, content changing height.
+    window.addEventListener('resize', scheduleMeasure);
+    window.addEventListener('load', scheduleMeasure);
+    window.setTimeout(measureContent, 1200);
+    if (window.ResizeObserver) new window.ResizeObserver(scheduleMeasure).observe(document.body);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleMeasure);
     window.addEventListener('mousemove', onMove, { passive: true });
     // Content moves under a fixed canvas, so the cut-outs must follow it.
     window.addEventListener('scroll', requestFrame, { passive: true });
