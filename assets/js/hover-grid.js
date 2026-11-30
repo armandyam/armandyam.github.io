@@ -39,6 +39,7 @@
   var CLOSE_CELLS = 8;          // gaps up to twice this many cells are closed up
   var MARGIN_CELLS = 2;         // breathing room kept around content, in cells
   var CONTAINER_SLACK = 60;     // px, a block this much taller than its text is a container
+  var SHORT_TEXT_RATIO = 0.6;   // text narrower than this share of its block is hugged
   var REMEASURE_MS = 150;       // debounce for re-measuring the content
 
   if (!window.matchMedia || !window.requestAnimationFrame) return;
@@ -300,13 +301,15 @@
     // Text is cut out as the box of the block that holds it (the paragraph,
     // heading, list item, link button or card), not line by line, so a column
     // of text gets one straight edge instead of following every line ending.
-    // The exception is loose text sitting directly in a big container: there
-    // the container's box says nothing about where the text is, so the text's
-    // own line boxes are used.
+    // Two exceptions, where the block's box says little about where the text
+    // is and the text's own line boxes are used instead: loose text sitting
+    // directly in a big container, and (in the main content) short text in a
+    // wide block, such as a section heading, which would otherwise leave a
+    // blank strip running across the page next to it.
     var range = document.createRange();
     var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
     var blocks = [];      // block elements holding text
-    var texts = [];       // per block: { lines: [boxes], top, bottom }
+    var texts = [];       // per block: { lines: [boxes], top, bottom, left, right }
     var node;
     while ((node = walker.nextNode())) {
       var parent = node.parentElement;
@@ -323,7 +326,7 @@
       if (at < 0) {
         at = blocks.length;
         blocks.push(block);
-        texts.push({ lines: [], top: Infinity, bottom: -Infinity });
+        texts.push({ lines: [], top: Infinity, bottom: -Infinity, left: Infinity, right: -Infinity });
       }
       range.selectNodeContents(node);
       var lines = range.getClientRects();
@@ -331,12 +334,17 @@
         texts[at].lines.push(lines[k]);
         texts[at].top = Math.min(texts[at].top, lines[k].top);
         texts[at].bottom = Math.max(texts[at].bottom, lines[k].bottom);
+        texts[at].left = Math.min(texts[at].left, lines[k].left);
+        texts[at].right = Math.max(texts[at].right, lines[k].right);
       }
     }
     for (i = 0; i < blocks.length; i++) {
       var box = blocks[i].getBoundingClientRect();
       var textHeight = texts[i].bottom - texts[i].top;
-      if (blocks[i] !== document.body && box.height <= textHeight + CONTAINER_SLACK) {
+      var textWidth = texts[i].right - texts[i].left;
+      var isContainer = blocks[i] === document.body || box.height > textHeight + CONTAINER_SLACK;
+      var isShortText = regionOf(blocks[i]) === 0 && textWidth < SHORT_TEXT_RATIO * box.width;
+      if (!isContainer && !isShortText) {
         add(blocks[i], [box]);
       } else {
         add(blocks[i], texts[i].lines);
