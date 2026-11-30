@@ -1,4 +1,5 @@
 <script src="{{ base_path }}/assets/js/main.min.js"></script>
+{% unless page.collection %}<script src="{{ base_path }}/assets/js/hover-grid.js" defer></script>{% endunless %}
 
 {% include analytics.html %}
 {% include /comments-providers/scripts.html %}
