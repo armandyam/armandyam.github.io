@@ -1,27 +1,20 @@
 /*
- * Hover mesh: an invisible anisotropic triangular mesh sits behind the page.
- * The triangle under the cursor is outlined, and each time the cursor enters
- * a new triangle a random subset of the triangles touching it flash and fade.
+ * Hover mesh: an invisible triangular mesh sits behind the page. The triangle
+ * under the cursor is outlined, and each time the cursor enters a new
+ * triangle a random subset of the triangles touching it flash and fade.
  *
- * The mesh is a lattice in (along, across) coordinates of a curved diagonal
- * feature line. Spacing along the feature is coarse; spacing across it is
- * very fine at the feature and grows geometrically away from it, so the
- * triangles are thin and aligned with the feature nearby (like a mesh adapted
- * to a shock) and roughly isotropic far from it. Points are jittered and each
- * quad is split along a random diagonal so the mesh looks unstructured.
+ * The mesh is a lattice of near-equilateral triangles with jittered points,
+ * so it reads as an unstructured but good-quality isotropic mesh.
+ *
+ * Nothing is drawn where the page has content: the header, the main content
+ * column and the footer are cut out, so the mesh only shows in the empty
+ * space around them.
  */
 (function () {
   'use strict';
 
-  var H_ALONG = 120;            // px, spacing along the feature
-  var H_ACROSS_MIN = 13;        // px, finest spacing across the feature
-  var H_ACROSS_MAX = 105;       // px, coarsest spacing across the feature
-  var GROWTH = [1.22, 1.38];    // geometric growth of across-spacing, per side
-  var JITTER = 0.4;             // point jitter, as a fraction of local spacing
-  var FEATURE_ANGLE = -1.08;    // rad, direction of the feature line
-  var FEATURE_ORIGIN = [0.6, 0.5]; // feature passes here (fraction of viewport)
-  var CURVE_AMPLITUDE = 120;    // px, how far the feature bends
-  var CURVE_LENGTH = 450;       // px, length scale of the bend
+  var EDGE = 84;                // px, target triangle edge length
+  var JITTER = 0.22;            // point jitter, as a fraction of EDGE
   var SEED = 1991;
 
   var NEIGHBOUR_CHANCE = 0.5;   // probability that each touching triangle lights up
@@ -31,6 +24,10 @@
   var NEIGHBOUR_STROKE_ALPHA = 0.35;
   var NEIGHBOUR_FILL_ALPHA = 0.07;
   var BUCKET = 64;              // px, cell size of the hit-test index
+
+  // Regions the mesh must stay out of, and the breathing room around them.
+  var CONTENT_SELECTOR = '.masthead, #main, #main > *, .page__footer';
+  var CONTENT_MARGIN = 14;      // px
 
   if (!window.matchMedia || !window.requestAnimationFrame) return;
   // Needs a real pointer; skip touch-only devices and reduced-motion users.
@@ -69,99 +66,48 @@
     };
   }
 
-  // Across-feature offsets from 0 out to `reach`, growing geometrically.
-  function gradedOffsets(reach, growth) {
-    var offsets = [];
-    var h = H_ACROSS_MIN;
-    var n = 0;
-    while (n < reach) {
-      n += h;
-      offsets.push(n);
-      h = Math.min(h * growth, H_ACROSS_MAX);
-    }
-    return offsets;
-  }
-
   function buildMesh() {
     var random = makeRandom(SEED);
-    var ox = FEATURE_ORIGIN[0] * width;
-    var oy = FEATURE_ORIGIN[1] * height;
-    var tx = Math.cos(FEATURE_ANGLE);   // unit vector along the feature
-    var ty = Math.sin(FEATURE_ANGLE);
-    var nx = -ty;                       // unit vector across the feature
-    var ny = tx;
-    // Far enough to cover every viewport corner from the origin, with margin.
-    var reach = Math.sqrt(width * width + height * height) + CURVE_AMPLITUDE + H_ALONG;
+    var rowHeight = EDGE * Math.sqrt(3) / 2;
+    // One extra ring of points on every side so the viewport is fully covered.
+    var nCols = Math.ceil(width / EDGE) + 4;
+    var nRows = Math.ceil(height / rowHeight) + 4;
+    var r, c;
 
-    var negative = gradedOffsets(reach, GROWTH[0]);
-    var positive = gradedOffsets(reach, GROWTH[1]);
-    var across = [];
-    var i, j;
-    for (i = negative.length - 1; i >= 0; i--) across.push(-negative[i]);
-    across.push(0);
-    for (i = 0; i < positive.length; i++) across.push(positive[i]);
-
-    var nAlong = 2 * Math.ceil(reach / H_ALONG) + 1;
-    var nAcross = across.length;
-    var gx = new Array(nAlong * nAcross);
-    var gy = new Array(nAlong * nAcross);
-
-    for (i = 0; i < nAlong; i++) {
-      for (j = 0; j < nAcross; j++) {
-        var before = j > 0 ? across[j] - across[j - 1] : H_ACROSS_MAX;
-        var after = j < nAcross - 1 ? across[j + 1] - across[j] : H_ACROSS_MAX;
-        var a = (i - (nAlong - 1) / 2) * H_ALONG + (random() - 0.5) * JITTER * H_ALONG;
-        var n = across[j] + (random() - 0.5) * JITTER * Math.min(before, after);
-        n += CURVE_AMPLITUDE * Math.sin(a / CURVE_LENGTH);  // bend the feature
-        gx[i * nAcross + j] = ox + a * tx + n * nx;
-        gy[i * nAcross + j] = oy + a * ty + n * ny;
-      }
-    }
-
-    // Split each quad along a random diagonal, keeping only visible triangles
-    // and renumbering the vertices they use.
     px = [];
     py = [];
+    for (r = 0; r < nRows; r++) {
+      for (c = 0; c < nCols; c++) {
+        var shift = r % 2 ? 0.5 : 0;   // odd rows sit half an edge to the right
+        px.push((c - 2 + shift) * EDGE + (random() - 0.5) * 2 * JITTER * EDGE);
+        py.push((r - 2) * rowHeight + (random() - 0.5) * 2 * JITTER * EDGE);
+      }
+    }
+
     tris = [];
     vertexTris = [];
-    var renumber = {};
+    for (var v = 0; v < px.length; v++) vertexTris.push([]);
 
-    function vertex(g) {
-      if (renumber[g] === undefined) {
-        renumber[g] = px.length;
-        px.push(gx[g]);
-        py.push(gy[g]);
-        vertexTris.push([]);
-      }
-      return renumber[g];
-    }
-
-    function addTriangle(a, b, c) {
-      var minX = Math.min(gx[a], gx[b], gx[c]);
-      var maxX = Math.max(gx[a], gx[b], gx[c]);
-      var minY = Math.min(gy[a], gy[b], gy[c]);
-      var maxY = Math.max(gy[a], gy[b], gy[c]);
-      if (maxX < 0 || minX > width || maxY < 0 || minY > height) return;
+    function addTriangle(a, b, d) {
       var index = tris.length / 3;
-      var corners = [vertex(a), vertex(b), vertex(c)];
-      for (var k = 0; k < 3; k++) {
-        tris.push(corners[k]);
-        vertexTris[corners[k]].push(index);
-      }
+      tris.push(a, b, d);
+      vertexTris[a].push(index);
+      vertexTris[b].push(index);
+      vertexTris[d].push(index);
     }
 
-    for (i = 0; i < nAlong - 1; i++) {
-      for (j = 0; j < nAcross - 1; j++) {
-        var p00 = i * nAcross + j;
-        var p01 = p00 + 1;
-        var p10 = p00 + nAcross;
-        var p11 = p10 + 1;
-        if (random() < 0.5) {
-          addTriangle(p00, p10, p11);
-          addTriangle(p00, p11, p01);
+    for (r = 0; r < nRows - 1; r++) {
+      for (c = 0; c < nCols - 1; c++) {
+        var top = r * nCols + c;
+        var bottom = top + nCols;
+        if (r % 2) {
+          // Upper row is the shifted one.
+          addTriangle(top, bottom + 1, bottom);
+          addTriangle(top, top + 1, bottom + 1);
         } else {
-          addTriangle(p00, p10, p01);
-          addTriangle(p10, p11, p01);
+          // Lower row is the shifted one.
+          addTriangle(top, top + 1, bottom);
+          addTriangle(top + 1, bottom + 1, bottom);
         }
       }
     }
@@ -207,6 +153,32 @@
       if (contains(candidates[i], x, y)) return candidates[i];
     }
     return -1;
+  }
+
+  // Viewport rectangles currently covered by page content, with a margin.
+  function contentRects() {
+    var rects = [];
+    var elements = document.querySelectorAll(CONTENT_SELECTOR);
+    for (var i = 0; i < elements.length; i++) {
+      var box = elements[i].getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) continue;
+      if (box.bottom < 0 || box.top > height || box.right < 0 || box.left > width) continue;
+      rects.push({
+        x: box.left - CONTENT_MARGIN,
+        y: box.top - CONTENT_MARGIN,
+        w: box.width + 2 * CONTENT_MARGIN,
+        h: box.height + 2 * CONTENT_MARGIN
+      });
+    }
+    return rects;
+  }
+
+  function overContent(x, y, rects) {
+    for (var i = 0; i < rects.length; i++) {
+      var rect = rects[i];
+      if (x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h) return true;
+    }
+    return false;
   }
 
   function resize() {
@@ -262,6 +234,12 @@
 
     if (cursorTri >= 0) drawTriangle(cursorTri, CURSOR_STROKE_ALPHA, 0);
 
+    // Cut the mesh out of everywhere the page has content.
+    var rects = contentRects();
+    for (var k = 0; k < rects.length; k++) {
+      ctx.clearRect(rects[k].x, rects[k].y, rects[k].w, rects[k].h);
+    }
+
     // Keep animating only while something is still fading.
     if (fading.length) requestFrame();
   }
@@ -283,7 +261,10 @@
   }
 
   function onMove(event) {
-    var t = triangleAt(event.clientX, event.clientY);
+    // Over content the effect is switched off entirely.
+    var t = overContent(event.clientX, event.clientY, contentRects())
+      ? -1
+      : triangleAt(event.clientX, event.clientY);
     if (t === cursorTri) return;
     cursorTri = t;
     if (t >= 0) addNeighbours(t);
@@ -311,6 +292,8 @@
     resize();
     window.addEventListener('resize', resize);
     window.addEventListener('mousemove', onMove, { passive: true });
+    // Content moves under a fixed canvas, so the cut-outs must follow it.
+    window.addEventListener('scroll', requestFrame, { passive: true });
     document.documentElement.addEventListener('mouseleave', onLeave);
     window.addEventListener('blur', onLeave);
   }
